@@ -1,6 +1,6 @@
 [package]
 name = "perplexity"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native Perplexity search-grounded provider for Kujo."
 license = "MIT"
 authors = ["Kujolang <contact@kujolang.ai>"]
