@@ -1,0 +1,4 @@
+from perplexity import create_client, chat
+client := create_client({"model": "sonar"})
+result := chat(client, {"messages": [{"role": "user", "content": "Say hello."}]})
+print(result["data"])

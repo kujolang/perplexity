@@ -1,0 +1,4 @@
+test_setup { from src.perplexity import create_client, chat }
+test "search-grounded request preserves citation controls" { c := create_client({"api_key": "fixture", "model": "sonar-pro", "transport": func(url, options) { assert_equal(options["_headers"]["Authorization"], "Bearer fixture"); assert_equal(contains(options["_body"], "return_citations"), 1); return Ok({"_status": 200, "_body": "{\"id\":\"x\",\"citations\":[\"https://example.test\"],\"choices\":[]}"}) }}); assert_true(chat(c, {"messages": [], "return_citations": true})["ok"]) }
+test "host policy rejects unsafe endpoint" { assert_true(create_client({"base_url": "http://remote.example"})["validation_error"] != "") }
+test "native errors are redacted" { c := create_client({"api_key": "secret", "transport": func(url, options) { return Err("secret failed") }}); r := chat(c, {}); assert_equal(contains(r["message"], "secret"), 0) }

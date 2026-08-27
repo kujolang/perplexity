@@ -1,0 +1,2 @@
+test_setup { from perplexity import create_client, perplexity_provider }
+test "installed exports resolve" { assert_equal(create_client({})["base_url"], "https://api.perplexity.ai"); assert_equal(perplexity_provider({})["name"], "perplexity") }
