@@ -2,3 +2,64 @@ test_setup { from src.perplexity import create_client, chat }
 test "search-grounded request preserves citation controls" { c := create_client({"api_key": "fixture", "model": "sonar-pro", "transport": func(url, options) { assert_equal(options["_headers"]["Authorization"], "Bearer fixture"); assert_equal(contains(options["_body"], "return_citations"), 1); return Ok({"_status": 200, "_body": "{\"id\":\"x\",\"citations\":[\"https://example.test\"],\"choices\":[]}"}) }}); assert_true(chat(c, {"messages": [], "return_citations": true})["ok"]) }
 test "host policy rejects unsafe endpoint" { assert_true(create_client({"base_url": "http://remote.example"})["validation_error"] != "") }
 test "native errors are redacted" { c := create_client({"api_key": "secret", "transport": func(url, options) { return Err("secret failed") }}); r := chat(c, {}); assert_equal(contains(r["message"], "secret"), 0) }
+
+test "ambient credential is confined to the hosted origin" {
+    c := create_client({"base_url":"https://gateway.example.invalid","transport":func(url,options) { return Err("unexpected gateway request") }})
+    assert_equal(c["api_key"],"")
+}
+
+test "HTTP policy disables redirects and checks response shape" {
+    c := create_client({"api_key":"fixture","transport":func(url,options) {
+        assert_equal(url,"https://api.perplexity.ai/v1/sonar")
+        assert_equal(options["redirects"],"none")
+        return Ok({"_status":200,"_body":"[]"})
+    }})
+    result := chat(c,{"messages":[{"role":"user","content":"fixture"}]})
+    assert_equal(result["ok"],false)
+}
+
+test "HTTP error bodies are redacted after decoding" {
+    c := create_client({"api_key":"fixture-token","transport":func(url,options) {
+        return Ok({"_status":401,"_body":"{\"error\":{\"message\":\"\\u0066ixture-token\"}}"})
+    }})
+    result := chat(c,{"messages":[{"role":"user","content":"fixture"}]})
+    assert_equal(result["ok"],false)
+    assert_equal(result["status_code"],401)
+    assert_equal(contains(to_json(result),"fixture-token"),0)
+}
+
+test "streaming preserves terminal coverage and search metadata" {
+    client := create_client({"api_key":"fixture-token","transport":func(url,options) {
+        assert_equal(options["_headers"]["Accept"],"text/event-stream")
+        assert_equal(parse_json(options["_body"])["stream"],true)
+        return Ok({"_status":200,"_stream_chunks":[
+            ": heartbeat\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"h",
+            "éllo\"},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"citations\":[\"https://example.test\"],\"usage\":{\"completion_tokens\":3}}\r\n\r\n"
+        ]})
+    }})
+    result := chat(client,{"stream":true,"messages":[{"role":"user","content":"fixture"}]})
+    assert_true(result["ok"])
+    assert_equal(result["events"][0]["choices"][0]["delta"]["content"],"héllo")
+    assert_equal(result["events"][1]["citations"][0],"https://example.test")
+}
+
+test "incomplete streams and in-band provider errors fail closed" {
+    incomplete := create_client({"api_key":"fixture","transport":func(url,options) {
+        return Ok({"_status":200,"_body":"data: {\"choices\":[{\"finish_reason\":null}]}\n\ndata: [DONE]\n\n"})
+    }})
+    assert_equal(chat(incomplete,{"stream":true})["ok"],false)
+    failed := create_client({"api_key":"fixture","transport":func(url,options) {
+        return Ok({"_status":200,"_body":"data: {\"error\":{\"message\":\"fixture rejected\"}}\n\n"})
+    }})
+    assert_equal(chat(failed,{"stream":true})["ok"],false)
+}
+
+test "explicit HTTPS gateway bearer is kept separate from ambient configuration" {
+    c := create_client({"base_url":"https://gateway.example.invalid/api/","api_key":"gateway-key","transport":func(url,options) {
+        assert_equal(url,"https://gateway.example.invalid/api/chat/completions")
+        assert_equal(options["_headers"]["Authorization"],"Bearer gateway-key")
+        return Ok({"_status":200,"_body":"{\"choices\":[{\"message\":{\"content\":\"answer\"}}]}"})
+    }})
+    assert_equal(chat(c,{"messages":[]})["data"]["choices"][0]["message"]["content"],"answer")
+}

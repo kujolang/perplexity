@@ -1,16 +1,246 @@
-func get(o, k, f) { if type(o) == "dict" && has_key(o, k) { return o[k] }; return f }
-func redact(v, s) { if type(v) == "string" && type(s) == "string" && s != "" { return replace(v, s, "[REDACTED]") }; return v }
-func valid(u) { if type(u) != "string" || trim(u) == "" { return "Perplexity base URL required." }; if contains(u, "@") || contains(u, "?") || contains(u, "#") { return "Perplexity URL unsafe." }; if contains(lower(u), "https://") { return "" }; return "Perplexity endpoint must use HTTPS." }
-func create_client_impl(config) { if type(config) != "dict" { config := {} }; base := get(config, "base_url", "https://api.perplexity.ai"); key := get(config, "api_key", env("PERPLEXITY_API_KEY")); if type(key) != "string" { key := "" }; return {"base_url": base, "api_key": key, "model": get(config, "model", "sonar"), "timeout": get(config, "timeout", 60.0), "transport": get(config, "transport", null), "validation_error": valid(base)} }
-func transport_for(c) { if type(get(c, "transport", null)) == "function" { return c["transport"] }; return http_request }
-func request(c, payload) {
-	if c["validation_error"] != "" { return {"ok": false, "message": c["validation_error"]} }
-	h := {"Content-Type": "application/json", "Authorization": "Bearer " + c["api_key"]}
-	result := transport_for(c)(c["base_url"] + "/chat/completions", {"method": "POST", "timeout": c["timeout"], "_headers": h, "_body": to_json(payload)})
-	match result {
-		case Err(e): { return {"ok": false, "message": redact(to_string(e), c["api_key"])} }
-		case Ok(r): { s := get(r, "_status", 0); raw := get(r, "_body", ""); d := null; try { d = parse_json(raw) } except e { d = {} }; if s < 200 || s > 299 { return {"ok": false, "status_code": s, "data": d} }; return {"ok": true, "status_code": s, "data": d} }
-	}
+CHAT_BASE := "https://api.perplexity.ai"
+MAX_RESPONSE_BYTES := 8388608
+
+func get(value, key, fallback) {
+    if type(value) == "dict" && has_key(value, key) { return value[key] }
+    return fallback
 }
+
+func endpoint(value) {
+    if type(value) != "string" { return "" }
+    url := trim(value)
+    if regex_match(url, "[\\x00-\\x20\\x7f@?#\\\\]") { return "" }
+    if !regex_match(lower(url), "^https://(?:[a-z0-9][a-z0-9.-]*|\\[[0-9a-f:.]+\\])(?::[0-9]{1,5})?(?:/[a-z0-9._~/-]*)?$") { return "" }
+    for part in split(url,"/") {
+        if part == "." || part == ".." { return "" }
+    }
+    authority := split(url,"/")[2]
+    port := regex_find_all(authority,":[0-9]{1,5}$")
+    if len(port) > 0 {
+        number := to_int(substring(port[0],1,len(port[0])))
+        if number < 1 || number > 65535 { return "" }
+    }
+    return regex_replace(url, "/+$", "")
+}
+
+func redact(text, key) {
+    if type(text) == "string" && key != "" { return replace(text, key, "[REDACTED]") }
+    return text
+}
+
+func redact_value(value, key) {
+    if key == "" { return value }
+    if type(value) == "string" { return redact(value,key) }
+    if type(value) != "dict" && type(value) != "array" { return value }
+    encoded := to_json(value)
+    key_literal := to_json(key)
+    if contains(encoded,substring(key_literal,1,len(key_literal)-1)) == 0 { return value }
+    // Inspect JSON text tokens so numbers and nested structure keep their types.
+    pattern := "\"(?:[^\"\\\\]|\\\\.)*\""
+    literals := regex_split(encoded,pattern)
+    tokens := regex_find_all(encoded,pattern)
+    output := range(0,2*len(tokens)+1)
+    for index in range(0,len(tokens)) {
+        output[2*index] = literals[index]
+        output[2*index+1] = to_json(redact(parse_json(tokens[index]),key))
+    }
+    output[2*len(tokens)] = literals[len(tokens)]
+    return parse_json(join(output,""))
+}
+
+func redact_wire(text, key) {
+    if key == "" || type(text) != "string" { return text }
+    if contains(text,key) == 0 && contains(text,"\\") == 0 { return text }
+    // Parse JSON strings before redaction so escaped credential values cannot
+    // surface when a consumer decodes the raw response.
+    try {
+        data := parse_json(text)
+        safe_data := redact_value(data,key)
+        if safe_data != data { return to_json(safe_data) }
+    } except error { }
+    encoded_key := to_json(key)
+    escaped_key := substring(encoded_key,1,len(encoded_key)-1)
+    return redact(redact(text,escaped_key),key)
+}
+
+func hosted(base) {
+    if base == "" { return false }
+    authority := lower(split(base,"/")[2])
+    return authority == "api.perplexity.ai" || authority == "api.perplexity.ai:443"
+}
+
+func chat_path(base) {
+    if hosted(base) && len(split(base,"/")) == 3 { return "/v1/sonar" }
+    return "/chat/completions"
+}
+
+func create_client_impl(config) {
+    base := endpoint(get(config,"base_url",CHAT_BASE))
+    key := get(config,"api_key",null)
+    if key == null && hosted(base) { key = env("PERPLEXITY_API_KEY") }
+    if type(key) != "string" { key = "" }
+    problem := ""
+    if base == "" { problem = "Perplexity base URL must be HTTPS." }
+    return {
+        "base_url":base,"api_key":key,"timeout":get(config,"timeout",60.0),
+        "model":get(config,"model","sonar"),"transport":get(config,"transport",null),
+        "validation_error":problem,
+    }
+}
+
+func provider_error(data) {
+    if get(data,"error",null) != null { return true }
+    choices := get(data,"choices",[])
+    return type(choices) == "array" && len(choices) > 0 && get(choices[0],"finish_reason","") == "error"
+}
+
+func failure_message(data) {
+    nested := get(data,"error",data)
+    message := get(nested,"message",nested)
+    if type(message) == "string" && message != "" { return message }
+    return "Perplexity request failed."
+}
+
+func stream_events(chunks,body) {
+    failed := {"ok":false,"events":[],"message":"Perplexity returned a malformed or incomplete SSE stream."}
+    parsed := parse_stream_impl(chunks,body)
+    if !parsed["ok"] || !parsed["complete"] || len(parsed["events"]) == 0 { return failed }
+    finished := false
+    for event in parsed["events"] {
+        if provider_error(event) { return {"ok":false,"events":[],"message":failure_message(event)} }
+        choices := get(event,"choices",[])
+        if type(choices) != "array" { return failed }
+        if len(choices) == 0 { continue }
+        if type(choices[0]) != "dict" { return failed }
+        reason := get(choices[0],"finish_reason",null)
+        if type(reason) == "string" && reason != "" { finished = true }
+    }
+    if !finished { return failed }
+    return {"ok":true,"events":parsed["events"]}
+}
+
+func stream_response(response,key,status) {
+    decoded := stream_events(get(response,"_stream_chunks",[]),get(response,"_body",""))
+    if !decoded["ok"] { return {"ok":false,"status_code":status,"message":redact_wire(decoded["message"],key)} }
+    original := decoded["events"]
+    pieces := range(0,len(original))
+    for index in range(0,len(original)) {
+        choices := get(original[index],"choices",[])
+        pieces[index] = ""
+        if len(choices) > 0 {
+            text := get(get(choices[0],"delta",{}),"content","")
+            if type(text) == "string" { pieces[index] = text }
+        }
+    }
+    text := join(pieces,"")
+    if redact(text,key) != text {
+        return {"ok":false,"status_code":status,"message":"Perplexity stream contained credentials."}
+    }
+    return {"ok":true,"status_code":status,"data":null,"events":redact_value(original,key)}
+}
+
+func response_map(response,key,stream) {
+    status := get(response,"_status",0)
+    if type(status) != "int" || status < 100 || status > 599 {
+        return {"ok":false,"message":"Perplexity returned an invalid HTTP status."}
+    }
+    body := get(response,"_body","")
+    if type(body) != "string" || byte_length(body) > MAX_RESPONSE_BYTES {
+        return {"ok":false,"status_code":status,"message":"Perplexity returned an invalid or oversized HTTP body."}
+    }
+    if stream && status >= 200 && status <= 299 { return stream_response(response,key,status) }
+    data := null
+    try { data = parse_json(body) } except error { }
+    if status < 200 || status > 299 || provider_error(data) {
+        return {"ok":false,"status_code":status,"message":redact_wire(failure_message(data),key),"data":redact_value(data,key)}
+    }
+    if type(data) != "dict" || type(get(data,"choices",null)) != "array" {
+        return {"ok":false,"status_code":status,"message":"Perplexity returned a malformed JSON response."}
+    }
+    return {"ok":true,"status_code":status,"data":redact_value(data,key)}
+}
+
+func chat_impl(client,options) {
+    base := endpoint(get(client,"base_url",""))
+    if base == "" { return {"ok":false,"message":"Perplexity base URL must be HTTPS."} }
+    key := get(client,"api_key","")
+    if type(key) != "string" || key == "" || regex_match(key,"[\\x00-\\x20\\x7f]") {
+        return {"ok":false,"message":"Perplexity requires a valid bearer API key."}
+    }
+    timeout := get(client,"timeout",60.0)
+    if (type(timeout) != "int" && type(timeout) != "float") || timeout <= 0 || timeout - timeout != 0 {
+        return {"ok":false,"message":"Perplexity timeout must be a positive finite number."}
+    }
+    if type(options) != "dict" { return {"ok":false,"message":"Perplexity chat options must be an object."} }
+    payload := options
+    if has_key(payload,"model") == 0 { payload["model"] = get(client,"model","sonar") }
+    stream := get(payload,"stream",false) == true
+    body := to_json(payload)
+    if byte_length(body) > MAX_RESPONSE_BYTES { return {"ok":false,"message":"Perplexity request is oversized."} }
+    headers := {"Content-Type":"application/json","Authorization":"Bearer "+key}
+    if stream { headers["Accept"] = "text/event-stream" }
+    request := {"method":"POST","timeout":timeout,"redirects":"none","max_response_bytes":MAX_RESPONSE_BYTES,"_headers":headers,"_body":body}
+    if stream { request["stream"] = true }
+    transport := get(client,"transport",null)
+    if type(transport) != "function" { transport = http_request }
+    result := transport(base+chat_path(base),request)
+    match result {
+        case Err(error): { return {"ok":false,"message":redact_wire(to_string(error),key)} }
+        case Ok(response): { return response_map(response,key,stream) }
+        case other: { return {"ok":false,"message":"Perplexity transport must return a Result."} }
+    }
+}
+
+func parse_stream_impl(chunks, body) {
+    failed := {"ok":false,"events":[],"complete":false}
+    combined := body
+    if type(chunks) == "array" && len(chunks) > 0 {
+        if len(chunks) > 65536 { return failed }
+        size := 0
+        for chunk in chunks {
+            if type(chunk) != "string" { return failed }
+            size = size + byte_length(chunk)
+            if size > MAX_RESPONSE_BYTES { return failed }
+        }
+        combined = join(chunks,"")
+    }
+    if type(combined) != "string" || byte_length(combined) > MAX_RESPONSE_BYTES { return failed }
+    if contains(combined,"\r") > 0 { combined = replace(replace(combined,"\r\n","\n"),"\r","\n") }
+    blocks := split(combined,"\n\n")
+    if len(blocks) > 65536 { return failed }
+    events := range(0,len(blocks))
+    count := 0
+    complete := false
+    for block in blocks {
+        data := ""
+        if starts_with(block,"data:") && contains(block,"\n") == 0 {
+            data = trim(substring(block,5,len(block)))
+        } else {
+            lines := []
+            for line in split(block,"\n") {
+                if starts_with(line,"data:") { lines = push(lines,substring(line,5,len(line))) }
+            }
+            data = trim(join(lines,"\n"))
+        }
+        if data == "" { continue }
+        if complete { return failed }
+        if data == "[DONE]" { complete = true; continue }
+        parsed := null
+        try { parsed := parse_json(data) } except error { return failed }
+        if type(parsed) != "dict" { return failed }
+        events[count] = parsed
+        count = count + 1
+    }
+    if ends_with(combined,"\n\n") { complete = true }
+    return {"ok":true,"events":slice(events,0,count),"complete":complete}
+}
+
 export create_client := create_client_impl
-export chat := func(c, options) { p := options; if type(p) != "dict" { p := {} }; if has_key(p, "model") == 0 { p["model"] := c["model"] }; return request(c, p) }
+export chat := chat_impl
+export perplexity_base := CHAT_BASE
+export perplexity_endpoint := endpoint
+export perplexity_hosted := hosted
+export perplexity_chat_path := chat_path
+export perplexity_stream_events := stream_events
+export perplexity_provider_error := provider_error
+export perplexity_failure_message := failure_message
