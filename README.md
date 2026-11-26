@@ -5,7 +5,7 @@
 [![built with Kujo](https://img.shields.io/badge/built%20with-Kujo-black)](https://github.com/kujolang/kujo)
 
 Perplexity search-grounded chat provider for Kujo, preserving citations,
-search filters, usage, and native response metadata.
+search filters, usage, and native response metadata. The supported Kujo runtime for current source is 1.6.0 or newer.
 
 ## Install
 
@@ -32,7 +32,7 @@ print(result["data"])
 
 ## Native Provider API
 
-Perplexity is not ordinary chat: web-grounding and citations are first-class.
+The native client keeps the Sonar response object, including citations and search results.
 
 ```kujo
 from perplexity import create_client, chat
@@ -52,17 +52,30 @@ metadata remain in native provider data.
 
 ```kujo
 from perplexity import perplexity_provider
-from ai_sdk import generate_text
+from src.ai_sdk import create_client, chat_completion
 
 provider := perplexity_provider({"model": "sonar-pro"})
-result := generate_text(provider, {"messages": [{"role": "user", "content": "Hello."}]})
-print(result["text"])
+client := create_client(provider, env("PERPLEXITY_API_KEY"))
+result := chat_completion(client, [{"role": "user", "content": "Hello."}], {})
+print(result["output_text"])
+print(result["raw"]["citations"])
 ```
 
 ## Authentication and security
 
-Set `PERPLEXITY_API_KEY`. Requests use `https://api.perplexity.ai`; unsafe hosts,
-embedded credentials, and credential leakage are rejected or redacted.
+Set `PERPLEXITY_API_KEY` for the official HTTPS origin. A custom HTTPS gateway
+requires its own explicitly supplied key. Requests disable redirects, and the
+native client bounds bodies and redacts the configured credential from returned
+data and errors. The SDK uses the hardened package transport and preserves
+citations and search results under `raw`.
+
+The hosted client uses `/v1/sonar`. Existing custom gateways keep the
+`/chat/completions` suffix. Perplexity ended Sonar support in September 2026.
+Its compatibility endpoint continues to serve synchronous and streaming
+requests while Perplexity migrates them internally. Native streaming results
+expose complete parsed events in the `events` field.
+
+[Perplexity's Sonar migration notice](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview)
 
 ## Testing and docs
 

@@ -26,7 +26,7 @@ artifacts = []
 ai-sdk = { source = "github:kujolang/ai-sdk", commit = "f3126dded28102f40d0ddecd50a559105c66f905" }
 [dev-dependencies]
 [scripts]
-test = "kujo test-run tests/native_tests.kujo"
+test = "PERPLEXITY_API_KEY=fixture-ambient kujo test-run tests/native_tests.kujo"
 test-driver = "kujo test-run tests/driver_tests.kujo"
 verify-offline = "bash scripts/release_quality_gate.sh"
 [package.exports]
