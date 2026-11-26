@@ -1,5 +1,5 @@
 from src.perplexity import perplexity_base, perplexity_endpoint, perplexity_hosted, perplexity_chat_path, perplexity_stream_events, perplexity_provider_error, perplexity_failure_message
-from src.ai_sdk import normalize_non_stream_success, normalize_stream_success
+from src.ai_sdk import normalize_non_stream_success
 
 func get(value,key,fallback) {
     if type(value) == "dict" && has_key(value,key) { return value[key] }
@@ -110,16 +110,18 @@ func decode_stream(context,parse,normalize,field,metadata,account) {
     parsed := parse(field(context,"chunks",[]),field(context,"body_text",""))
     if !parsed["ok"] { return {"ok":false} }
     events := parsed["events"]
-    result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),events,field(context,"fallback_model","sonar"))
-    provider := {"citations":[]}
-    usage := {}
-    for event in events {
-        provider = metadata(provider,event,field)
-        if type(field(event,"usage",null)) == "dict" { usage = event["usage"] }
+    fallback := field(context,"fallback_model","sonar")
+    model := parsed["model"]
+    if model == "" { model = fallback }
+    receipt := {
+        "id":parsed["id"],"model":model,"usage":parsed["usage"],
+        "choices":[{"message":{"content":parsed["text"]},"finish_reason":parsed["finish_reason"]}],
     }
-    provider["stream_events"] = field(result["raw"],"stream_events",[])
+    result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),receipt,fallback)
+    provider := {"citations":[],"stream_events":events}
+    for event in events { provider = metadata(provider,event,field) }
     result["raw_provider"] = provider
-    return account(result,usage,field)
+    return account(result,parsed["usage"],field)
 }
 
 func driver() {
@@ -128,7 +130,6 @@ func driver() {
     failed := perplexity_provider_error
     message_for := perplexity_failure_message
     normalize_chat := normalize_non_stream_success
-    normalize_stream := normalize_stream_success
     parser := perplexity_stream_events
     report_metadata := copy_search_metadata
     account := preserve_usage
@@ -141,7 +142,7 @@ func driver() {
         "validate":func(provider) { return validate_provider(provider,endpoint,field) },
         "decode_chat":func(context) { return chat_decoder(context,normalize_chat,field,failed,report_metadata,account) },
         "decode_error":func(context) { return error_decoder(context,field,failed,message_for) },
-        "decode_stream":func(context) { return stream_decoder(context,parser,normalize_stream,field,report_metadata,account) },
+        "decode_stream":func(context) { return stream_decoder(context,parser,normalize_chat,field,report_metadata,account) },
     }
 }
 

@@ -105,38 +105,42 @@ func stream_events(chunks,body) {
     failed := {"ok":false,"events":[],"message":"Perplexity returned a malformed or incomplete SSE stream."}
     parsed := parse_stream_impl(chunks,body)
     if !parsed["ok"] || !parsed["complete"] || len(parsed["events"]) == 0 { return failed }
-    finished := false
-    for event in parsed["events"] {
+    events := parsed["events"]
+    pieces := range(0,len(events))
+    finish := ""
+    request_id := ""
+    model := ""
+    usage := {}
+    for index in range(0,len(events)) {
+        event := events[index]
         if provider_error(event) { return {"ok":false,"events":[],"message":failure_message(event)} }
+        if request_id == "" { request_id = get(event,"id","") }
+        if model == "" { model = get(event,"model","") }
+        if type(get(event,"usage",null)) == "dict" { usage = event["usage"] }
         choices := get(event,"choices",[])
         if type(choices) != "array" { return failed }
+        pieces[index] = ""
         if len(choices) == 0 { continue }
-        if type(choices[0]) != "dict" { return failed }
+        if type(choices[0]) != "dict" || finish != "" { return failed }
         reason := get(choices[0],"finish_reason",null)
-        if type(reason) == "string" && reason != "" { finished = true }
+        if type(reason) == "string" && reason != "" { finish = reason }
+        text := get(get(choices[0],"delta",{}),"content","")
+        if type(text) == "string" { pieces[index] = text }
     }
-    if !finished { return failed }
-    return {"ok":true,"events":parsed["events"]}
+    if finish == "" { return failed }
+    return {
+        "ok":true,"events":events,"text":join(pieces,""),"id":request_id,
+        "model":model,"finish_reason":finish,"usage":usage,
+    }
 }
 
 func stream_response(response,key,status) {
     decoded := stream_events(get(response,"_stream_chunks",[]),get(response,"_body",""))
     if !decoded["ok"] { return {"ok":false,"status_code":status,"message":redact_wire(decoded["message"],key)} }
-    original := decoded["events"]
-    pieces := range(0,len(original))
-    for index in range(0,len(original)) {
-        choices := get(original[index],"choices",[])
-        pieces[index] = ""
-        if len(choices) > 0 {
-            text := get(get(choices[0],"delta",{}),"content","")
-            if type(text) == "string" { pieces[index] = text }
-        }
-    }
-    text := join(pieces,"")
-    if redact(text,key) != text {
+    if redact(decoded["text"],key) != decoded["text"] {
         return {"ok":false,"status_code":status,"message":"Perplexity stream contained credentials."}
     }
-    return {"ok":true,"status_code":status,"data":null,"events":redact_value(original,key)}
+    return {"ok":true,"status_code":status,"data":null,"events":redact_value(decoded["events"],key)}
 }
 
 func response_map(response,key,stream) {
