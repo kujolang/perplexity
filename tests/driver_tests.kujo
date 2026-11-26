@@ -1,2 +1,81 @@
-test_setup { from src.provider import perplexity_provider, perplexity_driver }
+test_setup {
+    from src.provider import perplexity_provider, perplexity_driver
+    from src.ai_sdk import create_client, chat_completion, chat_completion_stream
+}
 test "driver preserves native citation data" { p := perplexity_provider({"model": "sonar"}); d := perplexity_driver(); r := d["decode_chat"]({"data": {"id": "x", "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}], "citations": ["https://example.test"]}, "fallback_model": "sonar"}); assert_equal(r["raw_provider"]["citations"][0], "https://example.test") }
+
+test "SDK sends bounded search controls through the hosted Sonar endpoint" {
+    provider := perplexity_provider({"model":"sonar-pro"})
+    assert_equal(provider["api_key_env"],"PERPLEXITY_API_KEY")
+    assert_false(provider["capabilities"]["tool_calls"])
+    client := create_client(provider,"fixture-key")
+    transport := func(url,options) {
+        assert_equal(url,"https://api.perplexity.ai/v1/sonar")
+        assert_equal(options["redirects"],"none")
+        assert_equal(options["_headers"]["Authorization"],"Bearer fixture-key")
+        assert_equal(has_key(options["_headers"],"Host"),0)
+        body := parse_json(options["_body"])
+        assert_false(body["stream"])
+        assert_equal(body["search_domain_filter"],["example.test","-ignored.test"])
+        assert_equal(body["search_recency_filter"],"month")
+        assert_equal(body["web_search_options"]["search_context_size"],"high")
+        assert_equal(body["response_format"]["type"],"json_schema")
+        return Ok({"_status":200,"_body":"{\"id\":\"trace-1\",\"model\":\"sonar-pro\",\"choices\":[{\"message\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}],\"citations\":[\"https://example.test\"],\"search_results\":[{\"url\":\"https://example.test\",\"title\":\"Example\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5,\"cost\":{\"total_cost\":0.009}}}"})
+    }
+    schema := {"type":"object","properties":{}}
+    response := chat_completion(client,[{"role":"user","content":"fixture"}],{
+        "transport":transport,"max_retries":0,"headers":{"Host":"ignored.test","Authorization":"ignored"},
+        "search_domain_filter":["example.test","-ignored.test"],"search_recency_filter":"month",
+        "web_search_options":{"search_context_size":"high"},
+        "response_format":{"type":"json_schema","json_schema":{"name":"fixture","schema":schema}},
+    })
+    assert_true(response["ok"])
+    assert_equal(response["request_id"],"trace-1")
+    assert_equal(response["usage"]["total_tokens"],5)
+    assert_equal(response["usage"]["cost"],0.009)
+    assert_equal(response["raw"]["citations"][0],"https://example.test")
+    assert_equal(response["raw"]["search_results"][0]["title"],"Example")
+}
+
+test "SDK reads the complete Sonar stream and retains citations from earlier frames" {
+    client := create_client(perplexity_provider({"model":"sonar"}),"fixture-key")
+    transport := func(url,options) {
+        assert_equal(options["_headers"]["Accept"],"text/event-stream")
+        body := parse_json(options["_body"])
+        assert_true(body["stream"])
+        assert_equal(body["search_mode"],"academic")
+        return Ok({"_status":200,"_stream_chunks":[
+            ": processing\r\n\r\ndata: {\"id\":\"stream-1\",\"choices\":[{\"delta\":{\"content\":\"hé",
+            "llo\"},\"finish_reason\":null}],\"citations\":[\"https://example.test\"]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"search_results\":[{\"url\":\"https://example.test\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5,\"cost\":{\"total_cost\":0.01}}}\r\n\r\n",
+        ]})
+    }
+    result := chat_completion_stream(client,[{"role":"user","content":"fixture"}],{"transport":transport,"max_retries":0,"search_mode":"academic"},null)
+    assert_true(result["ok"])
+    assert_equal(result["output_text"],"héllo")
+    assert_equal(result["finish_reason"],"stop")
+    assert_equal(result["usage"]["total_tokens"],5)
+    assert_equal(result["usage"]["cost"],0.01)
+    assert_equal(result["raw"]["citations"][0],"https://example.test")
+    assert_equal(result["raw"]["search_results"][0]["url"],"https://example.test")
+}
+
+test "SDK gateway requires explicit bearer and recognizes provider failures" {
+    provider := perplexity_provider({"base_url":"https://gateway.example.invalid/sonar/"})
+    assert_equal(provider["api_key_env"],"")
+    assert_equal(provider["chat_path"],"/chat/completions")
+    client := create_client(provider,"fixture-key")
+    transport := func(url,options) {
+        assert_equal(url,"https://gateway.example.invalid/sonar/chat/completions")
+        assert_equal(options["_headers"]["Authorization"],"Bearer fixture-key")
+        return Ok({"_status":429,"_body":"{\"error\":{\"code\":\"limit\",\"message\":\"Retry later\",\"type\":\"rate_limit\"}}"})
+    }
+    response := chat_completion(client,[{"role":"user","content":"fixture"}],{"transport":transport,"max_retries":0})
+    assert_false(response["ok"])
+    assert_equal(response["error"]["code"],"provider_error")
+    assert_equal(response["error"]["provider_code"],"limit")
+    assert_true(response["error"]["retryable"])
+    assert_equal(response["error"]["message"],"Retry later")
+    assert_false(perplexity_driver()["decode_chat"]({"data":{"error":{"message":"partial"}}})["ok"])
+    assert_false(perplexity_driver()["decode_stream"]({"body_text":"data: {\"choices\":[{\"finish_reason\":null}]}\n\ndata: [DONE]\n\n"})["ok"])
+}

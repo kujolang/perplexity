@@ -1,10 +1,149 @@
-func get(o, k, f) { if type(o) == "dict" && has_key(o, k) { return o[k] }; return f }
-func provider_impl(config) { if type(config) != "dict" { config := {} }; return {"name": "perplexity", "base_url": "https://api.perplexity.ai", "chat_path": "/chat/completions", "api_key_env": "PERPLEXITY_API_KEY", "default_model": get(config, "model", "sonar"), "capabilities": {"streaming": true, "tool_calls": true}, "driver": driver()} }
-func describe(p) { return {"id": "perplexity-search-grounded", "protocol": "perplexity-openai-compatible", "auth": {"mode": "bearer"}, "capabilities": p["capabilities"]} }
-func validate(p) { return {"ok": true, "errors": []} }
-func encode_chat(ctx) { o := ctx["resolved_options"]; payload := {"model": get(o, "model", ctx["provider"]["default_model"]), "messages": ctx["messages"]}; for k in ["search_domain_filter", "search_recency_filter", "return_citations", "temperature", "max_tokens"] { if has_key(o, k) { payload[k] := o[k] } }; return {"url": ctx["provider"]["base_url"] + "/chat/completions", "method": "POST", "headers": {"Content-Type": "application/json"}, "protected_headers": ["Authorization", "Content-Type"], "body": to_json(payload), "stream_mode": get(o, "stream", false)} }
-func decode_chat(ctx) { d := ctx["data"]; cs := get(d, "choices", []); first := {}; if len(cs) > 0 { first := cs[0] }; m := get(first, "message", {}); return {"ok": true, "request_id": get(d, "id", ""), "model": get(d, "model", ctx["fallback_model"]), "output_text": get(m, "content", ""), "finish_reason": get(first, "finish_reason", "stop"), "tool_calls": get(m, "tool_calls", []), "usage": get(d, "usage", {}), "raw_provider": {"response": d, "citations": get(d, "citations", [])}} }
-func decode_error(ctx) { d := ctx["data"]; if type(d) != "dict" || has_key(d, "error") == 0 { return {"ok": false, "matched": false} }; return {"ok": false, "matched": true, "category": "provider", "message": get(d, "error", "Perplexity request failed"), "provider_code": "perplexity_error", "raw_provider": d} }
-func driver() { return {"contract": "ai-sdk-provider-driver", "version": "1.0.0", "id": "perplexity-search-grounded", "describe": describe, "validate": validate, "encode_chat": encode_chat, "decode_chat": decode_chat, "decode_error": decode_error} }
+from src.perplexity import perplexity_base, perplexity_endpoint, perplexity_hosted, perplexity_chat_path, perplexity_stream_events, perplexity_provider_error, perplexity_failure_message
+from src.ai_sdk import normalize_non_stream_success, normalize_stream_success
+
+func get(value,key,fallback) {
+    if type(value) == "dict" && has_key(value,key) { return value[key] }
+    return fallback
+}
+
+func provider_impl(config) {
+    base := perplexity_endpoint(get(config,"base_url",perplexity_base))
+    credential_env := ""
+    if perplexity_hosted(base) { credential_env = "PERPLEXITY_API_KEY" }
+    return {
+        "name":"perplexity","base_url":base,"chat_path":perplexity_chat_path(base),
+        "api_key_env":credential_env,"default_model":get(config,"model","sonar"),
+        "package_provider":true,"stream_usage":false,
+        "capabilities":{"streaming":true,"tool_calls":false,"structured_output":true,"json_schema":true,"json_mode":false},
+        "driver":driver(),
+    }
+}
+
+func describe(provider) {
+    return {
+        "id":"perplexity-search-grounded","protocol":"perplexity-openai-compatible",
+        "auth":{"mode":"bearer","allow_anonymous":false},"capabilities":provider["capabilities"],
+    }
+}
+
+func validate(provider,endpoint,field) {
+    if endpoint(field(provider,"base_url","")) == "" {
+        return {"ok":false,"errors":[{"field":"base_url","message":"Perplexity base URL must be HTTPS."}]}
+    }
+    return {"ok":true,"errors":[]}
+}
+
+func encode_chat(context) {
+    provider := context["provider"]
+    options := get(context,"options",{})
+    resolved := get(context,"resolved_options",{})
+    prepared := get(context,"payload",{})
+    payload := {
+        "model":get(prepared,"model",get(resolved,"model",provider["default_model"])),
+        "messages":get(prepared,"messages",context["messages"]),
+        "stream":get(prepared,"stream",get(resolved,"stream",false)),
+    }
+    for key in [
+        "search_domain_filter","search_recency_filter","search_after_date_filter","search_before_date_filter",
+        "last_updated_after_filter","last_updated_before_filter","search_language_filter","search_mode","search_type",
+        "web_search_options","disable_search","enable_search_classifier","return_citations","return_images",
+        "return_related_questions","image_domain_filter","image_format_filter","reasoning_effort",
+        "response_format","temperature","top_p","top_k","max_tokens","frequency_penalty","presence_penalty",
+    ] {
+        if has_key(prepared,key) { payload[key] = prepared[key] }
+        else if has_key(options,key) { payload[key] = options[key] }
+        else if has_key(resolved,key) { payload[key] = resolved[key] }
+    }
+    headers := {"Authorization":"Bearer "+get(context,"credential",""),"Content-Type":"application/json"}
+    if payload["stream"] == true { headers["Accept"] = "text/event-stream" }
+    return {
+        "url":provider["base_url"]+provider["chat_path"],"method":"POST","headers":headers,
+        "protected_headers":["Authorization","Content-Type"],"body":to_json(payload),"stream_mode":payload["stream"],
+    }
+}
+
+func copy_search_metadata(target,data,field) {
+    for key in ["citations","search_results","images","related_questions"] {
+        value := field(data,key,null)
+        if type(value) == "array" { target[key] = value }
+    }
+    return target
+}
+
+func preserve_usage(result,usage,field) {
+    cost := field(usage,"cost",null)
+    if type(cost) == "dict" { cost = field(cost,"total_cost",null) }
+    if (type(cost) == "int" || type(cost) == "float") && cost >= 0 && cost-cost == 0 {
+        receipt := result["usage"]
+        receipt["cost"] = cost
+        result["usage"] = receipt
+    }
+    return result
+}
+
+func decode_chat(context,normalize,field,failed,metadata,account) {
+    data := field(context,"data",null)
+    choices := field(data,"choices",null)
+    if failed(data) || type(choices) != "array" || len(choices) == 0 || type(field(choices[0],"message",null)) != "dict" {
+        return {"ok":false}
+    }
+    result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),data,field(context,"fallback_model","sonar"))
+    if result["request_id"] == "" { result["request_id"] = field(context,"request_id","") }
+    result["raw_provider"] = metadata({"response":data,"citations":[]},data,field)
+    return account(result,field(data,"usage",{}),field)
+}
+
+func decode_error(context,field,failed,message_for) {
+    data := field(context,"data",null)
+    if !failed(data) { return {"ok":false,"matched":false} }
+    status := field(context,"status_code",0)
+    category := "provider"
+    if status == 401 || status == 403 { category = "auth" }
+    if status == 429 { category = "rate_limit" }
+    return {
+        "ok":false,"matched":true,"category":category,"message":message_for(data),
+        "provider_code":field(field(data,"error",data),"code","perplexity_error"),"raw_provider":data,
+    }
+}
+
+func decode_stream(context,parse,normalize,field,metadata,account) {
+    parsed := parse(field(context,"chunks",[]),field(context,"body_text",""))
+    if !parsed["ok"] { return {"ok":false} }
+    events := parsed["events"]
+    result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),events,field(context,"fallback_model","sonar"))
+    provider := {"citations":[]}
+    usage := {}
+    for event in events {
+        provider = metadata(provider,event,field)
+        if type(field(event,"usage",null)) == "dict" { usage = event["usage"] }
+    }
+    provider["stream_events"] = field(result["raw"],"stream_events",[])
+    result["raw_provider"] = provider
+    return account(result,usage,field)
+}
+
+func driver() {
+    field := get
+    endpoint := perplexity_endpoint
+    failed := perplexity_provider_error
+    message_for := perplexity_failure_message
+    normalize_chat := normalize_non_stream_success
+    normalize_stream := normalize_stream_success
+    parser := perplexity_stream_events
+    report_metadata := copy_search_metadata
+    account := preserve_usage
+    validate_provider := validate
+    chat_decoder := decode_chat
+    error_decoder := decode_error
+    stream_decoder := decode_stream
+    return {
+        "contract":"ai-sdk-provider-driver","version":"1.0.0","id":"perplexity-search-grounded","describe":describe,"encode_chat":encode_chat,
+        "validate":func(provider) { return validate_provider(provider,endpoint,field) },
+        "decode_chat":func(context) { return chat_decoder(context,normalize_chat,field,failed,report_metadata,account) },
+        "decode_error":func(context) { return error_decoder(context,field,failed,message_for) },
+        "decode_stream":func(context) { return stream_decoder(context,parser,normalize_stream,field,report_metadata,account) },
+    }
+}
+
 export perplexity_provider := provider_impl
 export perplexity_driver := driver
