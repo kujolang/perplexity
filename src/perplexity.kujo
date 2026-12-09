@@ -188,10 +188,10 @@ func chat_impl(client,options) {
     transport := get(client,"transport",null)
     if type(transport) != "function" { transport = http_request }
     result := transport(base+chat_path(base),request)
+    if type(result) != "result" { return {"ok":false,"message":"Perplexity transport must return a Result."} }
     match result {
         case Err(error): { return {"ok":false,"message":redact_wire(to_string(error),key)} }
         case Ok(response): { return response_map(response,key,stream) }
-        case other: { return {"ok":false,"message":"Perplexity transport must return a Result."} }
     }
 }
 

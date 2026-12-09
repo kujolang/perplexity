@@ -63,3 +63,12 @@ test "explicit HTTPS gateway bearer is kept separate from ambient configuration"
     }})
     assert_equal(chat(c,{"messages":[]})["data"]["choices"][0]["message"]["content"],"answer")
 }
+
+test "malformed native transport reply returns a structured failure" {
+    client := create_client({"api_key":"fixture-key","transport":func(url,options) {
+        return {"_status":200,"_body":"{}"}
+    }})
+    result := chat(client,{"model":"sonar"})
+    assert_false(result["ok"])
+    assert_equal(result["message"],"Perplexity transport must return a Result.")
+}
