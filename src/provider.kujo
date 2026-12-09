@@ -62,10 +62,12 @@ func encode_chat(context) {
     }
 }
 
-func copy_search_metadata(target,data,field) {
+func copy_search_metadata(target,data) {
     for key in ["citations","search_results","images","related_questions"] {
-        value := field(data,key,null)
-        if type(value) == "array" { target[key] = value }
+        if has_key(data,key) {
+            value := data[key]
+            if type(value) == "array" { target[key] = value }
+        }
     }
     return target
 }
@@ -89,7 +91,7 @@ func decode_chat(context,normalize,field,failed,metadata,account) {
     }
     result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),data,field(context,"fallback_model","sonar"))
     if result["request_id"] == "" { result["request_id"] = field(context,"request_id","") }
-    result["raw_provider"] = metadata({"response":data,"citations":[]},data,field)
+    result["raw_provider"] = metadata({"response":data,"citations":[]},data)
     return account(result,field(data,"usage",{}),field)
 }
 
@@ -119,7 +121,7 @@ func decode_stream(context,parse,normalize,field,metadata,account) {
     }
     result := normalize({"provider":{"name":"perplexity"}},field(context,"status_code",0),receipt,fallback)
     provider := {"citations":[],"stream_events":events}
-    for event in events { provider = metadata(provider,event,field) }
+    for event in events { provider = metadata(provider,event) }
     result["raw_provider"] = provider
     return account(result,parsed["usage"],field)
 }
