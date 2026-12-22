@@ -1,4 +1,8 @@
 from perplexity import create_client, chat
 client := create_client({"model": "sonar"})
 result := chat(client, {"messages": [{"role": "user", "content": "Say hello."}]})
+if !result["ok"] {
+    eprint("perplexity request failed. Check your credentials and model configuration.")
+    exit(1)
+}
 print(result["data"])
